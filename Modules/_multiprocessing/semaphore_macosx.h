@@ -48,13 +48,14 @@ typedef int MEMORY_HANDLE;
 struct _CountersWorkaround{
     /*-- global datas --*/
     char shm_name[SIZE_SHM_NAME];
-    MEMORY_HANDLE handle_shm; // Memory handle.
+    MEMORY_HANDLE handle_shm;  // Memory handle.
     char shmlock_name[SIZE_SHMLOCK_NAME];
     SEM_HANDLE handle_shmlock; // Global memory lock to handle shared memory.
-    int max_open_sems;              // Max number of opened semaphores.
+    int max_open_sems;         // Max number of opened semaphores.
+    pid_t main_pid;            // PID of main process.
     /*-- Pointers to shared memory --*/
-    HeaderObject *header;     // Pointer to header (shared memory).
-    CounterObject*counters;   // Pointer to the first item of fixed array (shared memory).
+    HeaderObject *header;      // Pointer to header (shared memory).
+    CounterObject*counters;    // Pointer to the first item of fixed array (shared memory).
 };
 
 /*

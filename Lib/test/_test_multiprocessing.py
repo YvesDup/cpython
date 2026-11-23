@@ -2505,15 +2505,19 @@ class _TestBarrier(BaseTestCase):
         passes = 1000
         lock = self.Lock()
         conn, child_conn = self.Pipe(False)
+        ps = []
         for j in range(self.N):
             p = self.Process(target=self._test_thousand_f,
                            args=(self.barrier, passes, child_conn, lock))
             p.start()
             self.addCleanup(p.join)
+            ps.append(p)
 
         for i in range(passes):
             for j in range(self.N):
                 self.assertEqual(conn.recv(), i)
+        for p in ps:
+            p.join()
 
 #
 #
@@ -7915,14 +7919,12 @@ class _TestMacOSXSemaphore(BaseTestCase):
         # shared memory
         shm_name = _multiprocessing._MACOSX_SHAREDMEM_NAME
 
-        # shm lock
-        lock_name = _multiprocessing._MACOSX_SHMLOCK_NAME
-
         # check if shared mem already exists.
         with self.assertRaises(FileNotFoundError):
-            _posixshmem.shm_open(shm_name,
-                                os.O_RDWR,
-                                0o600)
+            _posixshmem.shm_open(shm_name, os.O_RDWR, 0o600)
+
+        # shm lock
+        lock_name = _multiprocessing._MACOSX_SHMLOCK_NAME
 
         # check if lock does not exists.
         with self.assertRaises(FileNotFoundError):
@@ -7976,7 +7978,7 @@ class _TestMacOSXSemaphore(BaseTestCase):
         # Starts n_acqs threads to acquire sems[-1],
         # which will update the sharedmem content regarding pending acquires.
         n_acqs = 3
-        ts = [threading.Thread(target= sems[-1].acquire) for _ in range(n_acqs)]
+        ts = [threading.Thread(target=sems[-1].acquire) for _ in range(n_acqs)]
         for t in ts:
             t.start()
 
@@ -7995,14 +7997,14 @@ class _TestMacOSXSemaphore(BaseTestCase):
                 _len = 16 # 4 ints
                 with memoryview(_mmap[:16]).cast('i') as _buf: # signed int
                     header = _buf[:4].tolist()
-                    self.assertEqual(header[0], n)
-                    self.assertEqual(header[1], _multiprocessing._MACOSX_MAX_OPEN_SEMS)
                     self.assertEqual(header[2], size)
+                    self.assertEqual(header[1], _multiprocessing._MACOSX_MAX_OPEN_SEMS)
+                    self.assertEqual(header[0], n)
                     sizeof_counter = header[-1]
 
                 start += _len
                 len_sem_name = 16   # 16 chars for the name of the semaphore
-                len_internal_counter = 6   # 3 unisgned short
+                len_internal_counter = 6   # 3 unsigned short
                 len_ctimestamp = 8 #    # 1 ctime
                 struct_format = (
                     (len_sem_name, 'B', memoryview.tobytes, self._get_name_and_test), # unsigned char

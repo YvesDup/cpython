@@ -434,6 +434,7 @@ _init_shm_names(pid_t pid)
     PyOS_snprintf(shm_semlock_counters.shmlock_name,
                   sizeof(shm_semlock_counters.shmlock_name),
                   "%s%ld", SHMLOCK_NAME, (long)pid);
+    shm_semlock_counters.main_pid = pid;
 }
 
 /*
@@ -459,12 +460,16 @@ _get_sem_max_from_kern_posix(void)
 int
 _PyMp_init_module_constants(PyObject *module)
 {
-    _init_shm_names(getpid());
+    pid_t main_pid = getpid();
+    _init_shm_names(main_pid);
     if (PyModule_AddStringConstant(module, "_MACOSX_SHAREDMEM_NAME",
                                    shm_semlock_counters.shm_name) < 0)
         return -1;
     if (PyModule_AddStringConstant(module, "_MACOSX_SHMLOCK_NAME",
                                    shm_semlock_counters.shmlock_name) < 0)
+        return -1;
+    if (PyModule_AddIntConstant(module, "_MACOSX_MAIN_PID",
+                                   shm_semlock_counters.main_pid) < 0)
         return -1;
 
     // A mutex is associated to each semaphore, so we could only open
@@ -485,7 +490,8 @@ PyObject *
 _multiprocessing_set_shm_names(PyObject *module, PyObject *args)
 {
     const char *shm_name, *gshmlock_name;
-    if (!PyArg_ParseTuple(args, "ss", &shm_name, &gshmlock_name))
+    pid_t pid = 0L;
+    if (!PyArg_ParseTuple(args, "ssI", &shm_name, &gshmlock_name, &pid))
         return NULL;
     strncpy(shm_semlock_counters.shm_name,
             shm_name, sizeof(shm_semlock_counters.shm_name) - 1);
@@ -493,6 +499,8 @@ _multiprocessing_set_shm_names(PyObject *module, PyObject *args)
     strncpy(shm_semlock_counters.shmlock_name,
             gshmlock_name, sizeof(shm_semlock_counters.shmlock_name) - 1);
     shm_semlock_counters.shmlock_name[sizeof(shm_semlock_counters.shmlock_name) - 1] = '\0';
+    shm_semlock_counters.main_pid = pid;
+
     Py_RETURN_NONE;
 }
 
@@ -595,10 +603,25 @@ acquire_lock(SEM_HANDLE handle)
 
 /*
 Global Lock functions as:
-- create the lock.
-- connect to the existing lock and lock it.
 - delete the lock.
+- create the locked lock.
+- connect to the existing lock and lock it.
 */
+
+static int
+delete_shmlock(void) {
+    int res = -1;
+
+    if (shm_semlock_counters.handle_shmlock != SEM_FAILED) {
+        res = SEM_CLOSE(shm_semlock_counters.handle_shmlock);
+        if(res == 0) {
+            shm_semlock_counters.handle_shmlock = SEM_FAILED;
+            res = SEM_UNLINK(shm_semlock_counters.shmlock_name);
+        }
+    }
+    return res;
+}
+
 static int
 create_shmlock_and_lock(const char *sem_name)
 {
@@ -630,18 +653,6 @@ connect_shmlock_and_lock(const char *sem_name)
         return -1;
     }
     return 0;
-}
-
-static int
-delete_shmlock(void) {
-    int res = -1;
-
-    if (shm_semlock_counters.handle_shmlock != SEM_FAILED) {
-        res = SEM_CLOSE(shm_semlock_counters.handle_shmlock);
-        shm_semlock_counters.handle_shmlock = SEM_FAILED;
-        SEM_UNLINK(shm_semlock_counters.shmlock_name);
-    }
-    return res;
 }
 
 /*
@@ -684,8 +695,9 @@ delete_shm_semlock_counters(int lock_shm) {
             shm_semlock_counters.header = NULL;
             shm_semlock_counters.counters = NULL;
 
+            // We keep the shared memeory handle value
+            // as an indicator of mmap area available.
             if (shm_semlock_counters.handle_shm > 0) {
-                close(shm_semlock_counters.handle_shm);
                 shm_semlock_counters.handle_shm = (MEMORY_HANDLE)0;
             }
             shm_unlink(shm_semlock_counters.shm_name);
@@ -744,9 +756,12 @@ create_shm_semlock_counters(const char *from_sem_name) {
         header->n_slots = shm_semlock_counters.max_open_sems;
         header->n_semlocks = 0;
         header->sizeof_counter = sizeof(CounterObject);
+        // We no longer have this shared memmory handle.
+        // It could be closed here without impact to the mapping area.
+        close(shm_semlock_counters.handle_shm);
         res = 0;
     } else {
-        // error mmap
+        // error creating mmap
         close(shm_semlock_counters.handle_shm);
         shm_semlock_counters.handle_shm = (MEMORY_HANDLE)0;
         res = -1;
@@ -792,6 +807,9 @@ connect_shm_semlock_counters(const char *from_sem_name)
         shm_semlock_counters.header = (HeaderObject *)datas;
         // First slot of array
         shm_semlock_counters.counters = (CounterObject *)(datas + sizeof(HeaderObject));
+        // We no longer have this shared memmory handle.
+        // It could be closed here without impact to the mapping area.
+        close(shm_semlock_counters.handle_shm);
         res = 0;
     } else {
         // error mmap
@@ -814,7 +832,8 @@ build_mutex_name(char *buf, int size, const char *name)
 }
 
 /*
-Search if the semaphore name is already stored in the array of CounterObject.
+Search if the semaphore name is already stored in the array of CounterObject,
+with the SHMLOCK held.
 */
 static CounterObject*
 _search_counter_from_sem_name(const char *sem_name)
@@ -834,7 +853,8 @@ _search_counter_from_sem_name(const char *sem_name)
 }
 
 /*
-Search for a free slot from the array of CounterObject.
+Search for a free slot from the array of CounterObject,
+with the SHMLOCK held.
 */
 static CounterObject*
 _search_counter_free_slot(void)
@@ -854,7 +874,8 @@ _search_counter_free_slot(void)
 }
 
 /*
-Connect a Semaphore with an existing CounterObject, from `SemLock__rebuild`.
+Connect a Semaphore with an existing CounterObject, from `SemLock__rebuild`,
+with the SHMLOCK held.
 */
 static CounterObject *
 connect_counter(const char *name)
@@ -868,7 +889,8 @@ connect_counter(const char *name)
 }
 
 /*
-Create a new CounterObject for a Semaphore, from `SemLock_Impl`.
+Create a new CounterObject for a Semaphore, from `SemLock_Impl`,
+with the SHMLOCK held.
 */
 static CounterObject *
 new_counter(const char *name, int value, int unlink)
@@ -893,7 +915,8 @@ new_counter(const char *name, int value, int unlink)
 }
 
 /*
-Remove CounterObject from shared mem.
+Remove CounterObject from shared memory with
+the SHMLOCK held
 */
 
 static int
@@ -1428,9 +1451,13 @@ semlock_dealloc(PyObject *op)
                 // case of 'fork' start method.
                 n_opened_sems = remove_counter(self->counter);
             }
-            RELEASE_SHMLOCK;
+            // RELEASE_SHMLOCK;
             if (!n_opened_sems) {
+                // Close and unlink the shmlock lock
+                // which is still acquired.
                 (void)delete_shmlock();
+            } else {
+                RELEASE_SHMLOCK;
             }
         }
         self->counter = NULL;
@@ -1690,9 +1717,12 @@ _PyMp_sem_unlink(const char *name)
             if (counter) {
                 n_opened_sems = remove_counter(counter);
             }
-            RELEASE_SHMLOCK;
             if (!n_opened_sems) {
+                // Close and unlink the shmlock
+                // lock which is still acquired.
                 (void)delete_shmlock();
+            } else {
+                RELEASE_SHMLOCK;
             }
         }
     }
